@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Бей их!</title>
 <style>
-  html,body{margin:0;height:100%;overflow:hidden;background:#87ceeb;font-family:system-ui,sans-serif}
-  canvas{display:block;width:100vw;height:100vh;touch-action:none}
+  html,body{margin:0;height:100%;overflow:hidden;background:#0f0f1e;font-family:system-ui,sans-serif}
+  canvas{display:block;position:fixed;inset:0;touch-action:none}
   #hud{position:fixed;top:8px;left:8px;right:8px;display:flex;gap:8px;justify-content:space-between;font-weight:700;color:#123;pointer-events:none;z-index:2}
   .pill{background:#ffffffcc;border-radius:999px;padding:6px 10px;box-shadow:0 2px 8px #0002}
-  #overlay{position:fixed;inset:0;display:grid;place-items:center;background:#0006;backdrop-filter:blur(4px);color:#fff;text-align:center;padding:20px;z-index:3}
+  #overlay{position:fixed;inset:0;display:grid;place-items:center;background:#0009;backdrop-filter:blur(4px);color:#fff;text-align:center;padding:20px;z-index:3}
   #overlay.hidden{display:none}
   .card{background:#fff;color:#123;border-radius:20px;padding:20px;max-width:340px;box-shadow:0 10px 30px #0004}
   .card h2{margin-top:0}
@@ -50,11 +50,22 @@ const overlayTitle = overlay.querySelector('h2');
 const overlayText = overlay.querySelector('p');
 const overlaySmall = overlay.querySelectorAll('small')[1];
 
-let W = 0, H = 0;
-const WALL_H = 74;
+/* ===== Фиксированное поле 12 × 13 клеток ===== */
+const CELL = 60;
+const COLS = 12;
+const ROWS = 14;
+const PLAY_W = COLS * CELL;            // 720
+const PLAY_H = ROWS * CELL;            // 780
+const WALL_H = 80;
+const LOGICAL_W = PLAY_W;              // 720
+const LOGICAL_H = WALL_H + PLAY_H;     // 860
+
+let cssW = 0, cssH = 0, DPR = 1;
+let viewScale = 1, viewOffsetX = 0, viewOffsetY = 0;
+
 let running = false;
 let score = 0, mistakes = 0, timeLeft = 60, last = 0;
-let player = { x: 0, y: 0, r: 15, speed: 270, invuln: 0, phase: 0, moving: false };
+let player = { x: PLAY_W / 2, y: WALL_H + PLAY_H / 2, r: 20, speed: 270, invuln: 0, phase: 0, moving: false };
 let entities = [];
 let obstacles = [];
 const keys = new Set();
@@ -63,52 +74,73 @@ let pointer = { x: 0, y: 0, active: false };
 function rand(a, b) { return Math.random() * (b - a) + a; }
 
 function resize() {
-  W = canvas.width = window.innerWidth;
-  H = canvas.height = window.innerHeight;
-  makeObstacles();
-  if (running) {
-    if (pointBlocked(player.x, player.y, player.r)) safePlayerSpawn();
-    for (const e of entities) if (pointBlocked(e.x, e.y, e.r)) respawn(e);
-  }
+  DPR = window.devicePixelRatio || 1;
+  cssW = window.innerWidth;
+  cssH = window.innerHeight;
+  canvas.width = cssW * DPR;
+  canvas.height = cssH * DPR;
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  viewScale = Math.min(cssW / LOGICAL_W, cssH / LOGICAL_H);
+  viewOffsetX = (cssW - LOGICAL_W * viewScale) / 2;
+  viewOffsetY = (cssH - LOGICAL_H * viewScale) / 2;
 }
 window.addEventListener('resize', resize);
 
-/* ===== Окружение: сетка 3×5, широкие проходы ===== */
+function screenToLogical(sx, sy) {
+  return {
+    x: (sx - viewOffsetX) / viewScale,
+    y: (sy - viewOffsetY) / viewScale
+  };
+}
+
+/* ===== Окружение ===== */
 function makeObstacles() {
   obstacles = [];
 
-  const tW = Math.min(120, W * 0.35);
-  obstacles.push({ type: 'teacher', x: (W - tW) / 2, y: 88, w: tW, h: 38, solid: true });
+  // Стол учителя у доски
+  const tW = 160, tH = 40;
+  obstacles.push({ 
+    type: 'teacher', 
+    x: (PLAY_W - tW) / 2, 
+    y: WALL_H + CELL, // было WALL_H + 5
+    w: tW, 
+    h: tH, solid: true });
 
-  obstacles.push({ type: 'shelf', x: 10, y: 14, w: 26, h: 48, solid: false });
-  obstacles.push({ type: 'shelf', x: W - 36, y: 14, w: 26, h: 48, solid: false });
+  // Полки — настенный декор
+  obstacles.push({ type: 'shelf', x: 8, y: 10, w: 26, h: 60, solid: false });
+  obstacles.push({ type: 'shelf', x: PLAY_W - 34, y: 10, w: 26, h: 60, solid: false });
 
+  // ===== Парты: 2 клетки в ширину, 1.15 клетки в высоту =====
+  // Проходы между партами — 1 клетка.
   const cols = 3, rows = 5;
-  const startY = 142;
-  const availW = W - 60;
-  const availH = H - startY - 26;
-  const gapMinX = 34, gapMinY = 34;
+  const deskW = CELL * 2;      // 120
+  const deskH = CELL * 1.15;   // 69
+  const gapX = CELL;           // 60
+  const gapY = CELL;           // 60
 
-  let deskW = Math.max(34, Math.min(110, (availW - (cols - 1) * gapMinX) / cols));
-  let gapX = Math.max(gapMinX, Math.min(90, (availW - cols * deskW) / (cols - 1)));
-  let deskH = Math.max(24, Math.min(70, (availH - (rows - 1) * gapMinY) / rows));
-  let gapY = Math.max(gapMinY, Math.min(60, (availH - rows * deskH) / (rows - 1)));
+  const totalW = cols * deskW + (cols - 1) * gapX;   // 480
+  const totalH = rows * deskH + (rows - 1) * gapY;   // 345 + 240 = 585
 
-  const totalW = cols * deskW + (cols - 1) * gapX;
-  const startX = (W - totalW) / 2;
+  const startX = (PLAY_W - totalW) / 2;              // 120
+  //const startY = WALL_H + CELL * 1.2;                // 152
+  const startY = WALL_H + CELL * 2 + tH; // 80 + 120 + 40 = 240
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const x = startX + c * (deskW + gapX);
       const y = startY + r * (deskH + gapY);
       obstacles.push({ type: 'desk', x, y, w: deskW, h: deskH, solid: true });
-      const chW = Math.min(24, deskW * 0.5);
+
+      // Стул под партой — декор
+      const chW = 40;
+      const chH = 14;
       obstacles.push({
         type: 'chair',
         x: x + deskW / 2 - chW / 2,
-        y: y + deskH + 2,
+        y: y + deskH + 3,
         w: chW,
-        h: 12,
+        h: chH,
         solid: false
       });
     }
@@ -116,7 +148,8 @@ function makeObstacles() {
 }
 
 function pointBlocked(x, y, r) {
-  if (x < r || x > W - r || y < WALL_H + r || y > H - r) return true;
+  if (x < r || x > PLAY_W - r) return true;
+  if (y < WALL_H + r || y > WALL_H + PLAY_H - r) return true;
   for (const o of obstacles) {
     if (!o.solid) continue;
     const cx = Math.max(o.x, Math.min(x, o.x + o.w));
@@ -127,21 +160,21 @@ function pointBlocked(x, y, r) {
 }
 
 function safePlayerSpawn() {
-  for (let i = 0; i < 160; i++) {
-    const x = rand(player.r + 8, W - player.r - 8);
-    const y = rand(WALL_H + player.r + 8, H - player.r - 8);
+  for (let i = 0; i < 200; i++) {
+    const x = rand(player.r + 8, PLAY_W - player.r - 8);
+    const y = rand(WALL_H + player.r + 8, WALL_H + PLAY_H - player.r - 8);
     if (!pointBlocked(x, y, player.r)) { player.x = x; player.y = y; return; }
   }
-  player.x = W / 2;
-  player.y = H - 60;
+  player.x = PLAY_W / 2;
+  player.y = WALL_H + PLAY_H - 60;
 }
 
-/* ===== Персонажи с человеческим поведением ===== */
+/* ===== Персонажи ===== */
 function makeEntity(type) {
   const isTarget = type === 'target';
   const e = {
     x: 0, y: 0,
-    r: isTarget ? 17 : 16,
+    r: isTarget ? 20 : 19,
     type,
     emoji: isTarget ? '👦' : '👧',
     heading: rand(0, Math.PI * 2),
@@ -163,9 +196,9 @@ function makeEntity(type) {
 }
 
 function safeSpawnEntity(e) {
-  for (let i = 0; i < 160; i++) {
-    e.x = rand(e.r + 8, W - e.r - 8);
-    e.y = rand(WALL_H + e.r + 8, H - e.r - 8);
+  for (let i = 0; i < 200; i++) {
+    e.x = rand(e.r + 8, PLAY_W - e.r - 8);
+    e.y = rand(WALL_H + e.r + 8, WALL_H + PLAY_H - e.r - 8);
     if (!pointBlocked(e.x, e.y, e.r)) return;
   }
 }
@@ -194,7 +227,6 @@ function pickNewHeading(e, sharpChance) {
 }
 
 function updateEntity(e, dt) {
-  // ===== Оглушение после пятнания: стоим на месте, мигаем, через 5 сек оживаем =====
   if (e.stunned > 0) {
     e.stunned -= dt;
     e.speed = 0;
@@ -209,7 +241,6 @@ function updateEntity(e, dt) {
     return;
   }
 
-  // ===== State machine: ходит / стоит =====
   e.stateTimer -= dt;
   if (e.stateTimer <= 0) {
     if (e.state === 'idle') {
@@ -227,12 +258,10 @@ function updateEntity(e, dt) {
   if (e.state === 'walk' && Math.random() < dt * 0.35) {
     e.targetSpeed = e.maxSpeed * rand(0.55, 1);
   }
-
   if (e.state === 'walk' && Math.random() < dt * 0.4) {
     pickNewHeading(e, 0.15);
   }
 
-  // ===== Плавный разворот =====
   let diff = e.desiredHeading - e.heading;
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
@@ -240,25 +269,22 @@ function updateEntity(e, dt) {
   if (Math.abs(diff) <= maxTurn) e.heading = e.desiredHeading;
   else e.heading += Math.sign(diff) * maxTurn;
 
-  // ===== Плавное изменение скорости =====
   const accel = 180;
   if (e.speed < e.targetSpeed) e.speed = Math.min(e.targetSpeed, e.speed + accel * dt);
   else e.speed = Math.max(e.targetSpeed, e.speed - accel * dt);
 
-  // ===== Движение =====
   e.x += Math.cos(e.heading) * e.speed * dt;
   e.y += Math.sin(e.heading) * e.speed * dt;
   e.phase += dt * (e.speed * 0.08 + 1.5);
 
-  // ===== Стены =====
   let hitWall = false;
   if (e.x < e.r) { e.x = e.r; if (Math.cos(e.heading) < -0.3) hitWall = true; }
-  if (e.x > W - e.r) { e.x = W - e.r; if (Math.cos(e.heading) > 0.3) hitWall = true; }
+  if (e.x > PLAY_W - e.r) { e.x = PLAY_W - e.r; if (Math.cos(e.heading) > 0.3) hitWall = true; }
   if (e.y < WALL_H + e.r) { e.y = WALL_H + e.r; if (Math.sin(e.heading) < -0.3) hitWall = true; }
-  if (e.y > H - e.r) { e.y = H - e.r; if (Math.sin(e.heading) > 0.3) hitWall = true; }
+  if (e.y > WALL_H + PLAY_H - e.r) { e.y = WALL_H + PLAY_H - e.r; if (Math.sin(e.heading) > 0.3) hitWall = true; }
 
   if (hitWall) {
-    e.desiredHeading = Math.atan2(H / 2 - e.y, W / 2 - e.x);
+    e.desiredHeading = Math.atan2((WALL_H + PLAY_H / 2) - e.y, (PLAY_W / 2) - e.x);
     if (e.state === 'idle') {
       e.state = 'walk';
       e.stateTimer = rand(e.walkRange[0], e.walkRange[1]);
@@ -266,7 +292,6 @@ function updateEntity(e, dt) {
     }
   }
 
-  // ===== Столкновение с партами / столом =====
   for (const o of obstacles) {
     if (!o.solid) continue;
     const cx = Math.max(o.x, Math.min(e.x, o.x + o.w));
@@ -304,7 +329,6 @@ function startGame() {
   player.phase = 0;
   player.moving = false;
   running = true;
-  makeObstacles();
   safePlayerSpawn();
   resetEntities();
   overlay.classList.add('hidden');
@@ -319,7 +343,7 @@ function endGame(win) {
   running = false;
   overlay.classList.remove('hidden');
   overlayTitle.textContent = win ? 'Время вышло!' : 'Слишком много ошибок';
-  overlayText.innerHTML = `Очки: <b>${score}</b>. ${win ? 'Отличный забег!' : 'Попробуй ещё раз — не задевай 😊.'}`;
+  overlayText.innerHTML = `Очки: <b>${score}</b>. ${win ? 'Отличный забег!' : 'Попробуй ещё раз — не обижай 👧.'}`;
   overlaySmall.textContent = 'Нажми «Ещё раз», чтобы продолжить.';
   startBtn.textContent = 'Ещё раз';
 }
@@ -344,7 +368,6 @@ function update(dt) {
   timeEl.textContent = Math.ceil(timeLeft);
   player.invuln = Math.max(0, player.invuln - dt);
 
-  // ===== Управление игроком =====
   let dx = 0, dy = 0;
   if (keys.has('ArrowLeft') || keys.has('a') || keys.has('ф')) dx -= 1;
   if (keys.has('ArrowRight') || keys.has('d') || keys.has('в')) dx += 1;
@@ -365,13 +388,11 @@ function update(dt) {
 
   movePlayerAxis(dx * player.speed * dt, 'x');
   movePlayerAxis(dy * player.speed * dt, 'y');
-  player.x = Math.max(player.r, Math.min(W - player.r, player.x));
-  player.y = Math.max(WALL_H + player.r, Math.min(H - player.r, player.y));
+  player.x = Math.max(player.r, Math.min(PLAY_W - player.r, player.x));
+  player.y = Math.max(WALL_H + player.r, Math.min(WALL_H + PLAY_H - player.r, player.y));
 
-  // ===== Обновление ботов =====
   for (const e of entities) updateEntity(e, dt);
 
-  // ===== Расталкивание ботов (оглушённые — неподвижная опора) =====
   for (let i = 0; i < entities.length; i++) {
     for (let j = i + 1; j < entities.length; j++) {
       const a = entities[i], b = entities[j];
@@ -398,19 +419,17 @@ function update(dt) {
     }
   }
   for (const e of entities) {
-    e.x = Math.max(e.r, Math.min(W - e.r, e.x));
-    e.y = Math.max(WALL_H + e.r, Math.min(H - e.r, e.y));
+    e.x = Math.max(e.r, Math.min(PLAY_W - e.r, e.x));
+    e.y = Math.max(WALL_H + e.r, Math.min(WALL_H + PLAY_H - e.r, e.y));
   }
 
-  // ===== Встречи с игроком =====
   if (player.invuln > 0) return;
   for (const e of entities) {
-    if (e.stunned > 0) continue; // уже оглушён — повторно не считаем
+    if (e.stunned > 0) continue;
     if (Math.hypot(player.x - e.x, player.y - e.y) < player.r + e.r) {
       if (e.type === 'target') {
         score++;
         scoreEl.textContent = score;
-        // Не телепорт! Замирает и мигает 5 секунд.
         e.stunned = 5;
         e.speed = 0;
         e.targetSpeed = 0;
@@ -457,39 +476,56 @@ function resolveAxis(c, r, axis) {
 
 /* ===== Отрисовка ===== */
 function draw() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  ctx.fillStyle = '#0f0f1e';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  ctx.save();
+  ctx.translate(viewOffsetX, viewOffsetY);
+  ctx.scale(viewScale, viewScale);
+
+  // Пол
   ctx.fillStyle = '#f3e7d3';
-  ctx.fillRect(0, 0, W, H);
+  ctx.fillRect(0, WALL_H, PLAY_W, PLAY_H);
+
+  // Сетка
   ctx.strokeStyle = '#e3d2b3';
   ctx.lineWidth = 1;
-  for (let x = 0; x < W; x += 60) {
-    ctx.beginPath(); ctx.moveTo(x, WALL_H); ctx.lineTo(x, H); ctx.stroke();
+  for (let i = 0; i <= COLS; i++) {
+    const x = i * CELL;
+    ctx.beginPath(); ctx.moveTo(x, WALL_H); ctx.lineTo(x, WALL_H + PLAY_H); ctx.stroke();
   }
-  for (let y = WALL_H; y < H; y += 60) {
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  for (let j = 0; j <= ROWS; j++) {
+    const y = WALL_H + j * CELL;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(PLAY_W, y); ctx.stroke();
   }
 
+  // Стена
   ctx.fillStyle = '#d9c8a8';
-  ctx.fillRect(0, 0, W, WALL_H);
+  ctx.fillRect(0, 0, PLAY_W, WALL_H);
   ctx.fillStyle = '#c2ae8a';
-  ctx.fillRect(0, WALL_H - 4, W, 4);
+  ctx.fillRect(0, WALL_H - 4, PLAY_W, 4);
 
-  const bw = Math.min(W * 0.7, 640);
-  const bx = (W - bw) / 2;
+  // Доска
+  const bw = PLAY_W * 0.7;
+  const bx = (PLAY_W - bw) / 2;
   ctx.fillStyle = '#7a5a3a';
-  ctx.fillRect(bx - 4, 22, bw + 8, 34);
+  ctx.fillRect(bx - 4, 16, bw + 8, 44);
   ctx.fillStyle = '#2f4a34';
-  ctx.fillRect(bx, 26, bw, 26);
+  ctx.fillRect(bx, 20, bw, 36);
   ctx.strokeStyle = 'rgba(255,255,255,0.55)';
   ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.moveTo(bx + 16, 34); ctx.lineTo(bx + bw * 0.35, 34); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(bx + 16, 42); ctx.lineTo(bx + bw * 0.55, 42); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(bx + 16, 30); ctx.lineTo(bx + bw * 0.35, 30); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(bx + 16, 40); ctx.lineTo(bx + bw * 0.55, 40); ctx.stroke();
   ctx.fillStyle = '#ffffff';
-  ctx.fillRect(bx + 10, 54, 8, 3);
-  ctx.fillRect(bx + 24, 54, 6, 3);
+  ctx.fillRect(bx + 10, 50, 8, 3);
+  ctx.fillRect(bx + 24, 50, 6, 3);
 
-  const clkX = W - 44, clkY = 38;
+  // Часы
+  const clkX = PLAY_W - 70, clkY = 40;
   ctx.fillStyle = '#fff';
-  ctx.beginPath(); ctx.arc(clkX, clkY, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(clkX, clkY, 14, 0, Math.PI * 2); ctx.fill();
   ctx.strokeStyle = '#333'; ctx.lineWidth = 2; ctx.stroke();
   ctx.beginPath(); ctx.moveTo(clkX, clkY); ctx.lineTo(clkX, clkY - 9); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(clkX, clkY); ctx.lineTo(clkX + 6, clkY); ctx.stroke();
@@ -499,22 +535,18 @@ function draw() {
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  // Боты: обычные + оглушённые (мигают)
   const nowMs = performance.now();
   const blinkOn = Math.floor(nowMs / 150) % 2 === 0;
   for (const e of entities) {
-    const bob = e.speed > 8 ? Math.abs(Math.sin(e.phase)) * 2.6 : 0;
+    const bob = e.speed > 8 ? Math.abs(Math.sin(e.phase)) * 3 : 0;
     ctx.save();
-    if (e.stunned > 0) {
-      ctx.globalAlpha = blinkOn ? 1 : 0.15;
-    }
+    if (e.stunned > 0) ctx.globalAlpha = blinkOn ? 1 : 0.15;
     ctx.font = `${e.r * 2}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
     ctx.fillText(e.emoji, e.x, e.y - bob);
     ctx.restore();
   }
 
-  // Игрок
-  const pBob = player.moving ? Math.abs(Math.sin(player.phase)) * 2.6 : 0;
+  const pBob = player.moving ? Math.abs(Math.sin(player.phase)) * 3 : 0;
   ctx.save();
   if (player.invuln > 0) {
     ctx.globalAlpha = 0.45 + 0.55 * Math.abs(Math.sin(performance.now() / 100));
@@ -525,8 +557,14 @@ function draw() {
 
   if (player.invuln > 0) {
     ctx.fillStyle = 'rgba(255,0,0,0.08)';
-    ctx.fillRect(0, 0, W, H);
+    ctx.fillRect(0, 0, PLAY_W, LOGICAL_H);
   }
+
+  ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+  ctx.restore();
 }
 
 function drawObstacle(o) {
@@ -538,13 +576,13 @@ function drawObstacle(o) {
     ctx.fillStyle = '#a86a3a';
     ctx.fillRect(o.x + 4, o.y + 4, o.w - 8, o.h - 8);
     ctx.fillStyle = '#f4e3c2';
-    ctx.fillRect(o.x + o.w * 0.6, o.y + 8, 26, 7);
+    ctx.fillRect(o.x + o.w * 0.6, o.y + 8, 30, 8);
     ctx.fillStyle = '#e8d2a8';
-    ctx.fillRect(o.x + o.w * 0.6, o.y + 17, 26, 7);
+    ctx.fillRect(o.x + o.w * 0.6, o.y + 18, 30, 8);
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(o.x + 12, o.y + 12, 20, 14);
+    ctx.fillRect(o.x + 14, o.y + 12, 26, 16);
     ctx.strokeStyle = '#c8bda5'; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(o.x + 14, o.y + 19); ctx.lineTo(o.x + 30, o.y + 19); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(o.x + 16, o.y + 20); ctx.lineTo(o.x + 38, o.y + 20); ctx.stroke();
   } else if (o.type === 'desk') {
     ctx.fillStyle = 'rgba(0,0,0,0.15)';
     ctx.fillRect(o.x + 3, o.y + 3, o.w, o.h);
@@ -552,12 +590,17 @@ function drawObstacle(o) {
     ctx.fillRect(o.x, o.y, o.w, o.h);
     ctx.fillStyle = '#b47644';
     ctx.fillRect(o.x + 3, o.y + 3, o.w - 6, o.h - 6);
+    // Тетрадка
     ctx.fillStyle = '#fff8e0';
-    ctx.fillRect(o.x + o.w * 0.3, o.y + o.h * 0.25, o.w * 0.4, o.h * 0.5);
+    ctx.fillRect(o.x + o.w * 0.28, o.y + o.h * 0.22, o.w * 0.44, o.h * 0.56);
     ctx.strokeStyle = '#c8bda5';
     ctx.beginPath();
-    ctx.moveTo(o.x + o.w * 0.34, o.y + o.h * 0.42);
-    ctx.lineTo(o.x + o.w * 0.66, o.y + o.h * 0.42);
+    ctx.moveTo(o.x + o.w * 0.32, o.y + o.h * 0.42);
+    ctx.lineTo(o.x + o.w * 0.68, o.y + o.h * 0.42);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(o.x + o.w * 0.32, o.y + o.h * 0.58);
+    ctx.lineTo(o.x + o.w * 0.55, o.y + o.h * 0.58);
     ctx.stroke();
   } else if (o.type === 'chair') {
     ctx.fillStyle = '#5a3a1a';
@@ -598,17 +641,24 @@ document.addEventListener('keydown', e => {
 document.addEventListener('keyup', e => keys.delete(e.key));
 
 canvas.addEventListener('pointerdown', e => {
+  const p = screenToLogical(e.clientX, e.clientY);
   pointer.active = true;
-  pointer.x = e.clientX;
-  pointer.y = e.clientY;
+  pointer.x = p.x;
+  pointer.y = p.y;
 });
 canvas.addEventListener('pointermove', e => {
-  if (pointer.active) { pointer.x = e.clientX; pointer.y = e.clientY; }
+  if (pointer.active) {
+    const p = screenToLogical(e.clientX, e.clientY);
+    pointer.x = p.x;
+    pointer.y = p.y;
+  }
 });
 window.addEventListener('pointerup', () => pointer.active = false);
 window.addEventListener('pointercancel', () => pointer.active = false);
 startBtn.addEventListener('click', startGame);
 
+/* ===== Старт ===== */
+makeObstacles();
 resize();
 draw();
 </script>
