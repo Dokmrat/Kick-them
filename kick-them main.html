@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Бей их!</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#87ceeb;font-family:system-ui,sans-serif}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none}
+  #hud{position:fixed;top:8px;left:8px;right:8px;display:flex;gap:8px;justify-content:space-between;font-weight:700;color:#123;pointer-events:none;z-index:2}
+  .pill{background:#ffffffcc;border-radius:999px;padding:6px 10px;box-shadow:0 2px 8px #0002}
+  #overlay{position:fixed;inset:0;display:grid;place-items:center;background:#0006;backdrop-filter:blur(4px);color:#fff;text-align:center;padding:20px;z-index:3}
+  #overlay.hidden{display:none}
+  .card{background:#fff;color:#123;border-radius:20px;padding:20px;max-width:340px;box-shadow:0 10px 30px #0004}
+  .card h2{margin-top:0}
+  button{border:0;border-radius:12px;padding:12px 18px;font-size:16px;font-weight:700;background:#ff6b9d;color:#fff;cursor:pointer}
+  button:hover{filter:brightness(1.05)}
+  small{opacity:.7}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div class="pill">Очки: <span id="score">0</span></div>
+  <div class="pill">Ошибки: <span id="miss">0</span>/3</div>
+  <div class="pill">Время: <span id="time">60</span></div>
+</div>
+<div id="overlay">
+  <div class="card">
+    <h2>Бей их!</h2>
+    <p>Ты — <b>👧🏻</b>. Догоняй только <b>противных мальчиков 👦</b> и бей их (ну куда бить сама знаешь 😉). Только не обижай<b>👧 девочек</b>.</p>
+    <p><small>Управление: WASD / стрелки или палец/мышь.</small></p>
+    <button id="start">Играть</button>
+  </div>
+</div>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+const tg = window.Telegram?.WebApp;
+tg?.ready();
+tg?.expand();
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const missEl = document.getElementById('miss');
+const timeEl = document.getElementById('time');
+const overlay = document.getElementById('overlay');
+const startBtn = document.getElementById('start');
+const overlayTitle = overlay.querySelector('h2');
+const overlayText = overlay.querySelector('p');
+const overlaySmall = overlay.querySelectorAll('small')[1];
+
+let W = 0, H = 0;
+const WALL_H = 74;
+let running = false;
+let score = 0, mistakes = 0, timeLeft = 60, last = 0;
+let player = { x: 0, y: 0, r: 15, speed: 270, invuln: 0, phase: 0, moving: false };
+let entities = [];
+let obstacles = [];
+const keys = new Set();
+let pointer = { x: 0, y: 0, active: false };
+
+function rand(a, b) { return Math.random() * (b - a) + a; }
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  makeObstacles();
+  if (running) {
+    if (pointBlocked(player.x, player.y, player.r)) safePlayerSpawn();
+    for (const e of entities) if (pointBlocked(e.x, e.y, e.r)) respawn(e);
+  }
+}
+window.addEventListener('resize', resize);
+
+/* ===== Окружение: сетка 3×5, широкие проходы ===== */
+function makeObstacles() {
+  obstacles = [];
+
+  const tW = Math.min(120, W * 0.35);
+  obstacles.push({ type: 'teacher', x: (W - tW) / 2, y: 88, w: tW, h: 38, solid: true });
+
+  obstacles.push({ type: 'shelf', x: 10, y: 14, w: 26, h: 48, solid: false });
+  obstacles.push({ type: 'shelf', x: W - 36, y: 14, w: 26, h: 48, solid: false });
+
+  const cols = 3, rows = 5;
+  const startY = 142;
+  const availW = W - 60;
+  const availH = H - startY - 26;
+  const gapMinX = 34, gapMinY = 34;
+
+  let deskW = Math.max(34, Math.min(110, (availW - (cols - 1) * gapMinX) / cols));
+  let gapX = Math.max(gapMinX, Math.min(90, (availW - cols * deskW) / (cols - 1)));
+  let deskH = Math.max(24, Math.min(70, (availH - (rows - 1) * gapMinY) / rows));
+  let gapY = Math.max(gapMinY, Math.min(60, (availH - rows * deskH) / (rows - 1)));
+
+  const totalW = cols * deskW + (cols - 1) * gapX;
+  const startX = (W - totalW) / 2;
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x = startX + c * (deskW + gapX);
+      const y = startY + r * (deskH + gapY);
+      obstacles.push({ type: 'desk', x, y, w: deskW, h: deskH, solid: true });
+      const chW = Math.min(24, deskW * 0.5);
+      obstacles.push({
+        type: 'chair',
+        x: x + deskW / 2 - chW / 2,
+        y: y + deskH + 2,
+        w: chW,
+        h: 12,
+        solid: false
+      });
+    }
+  }
+}
+
+function pointBlocked(x, y, r) {
+  if (x < r || x > W - r || y < WALL_H + r || y > H - r) return true;
+  for (const o of obstacles) {
+    if (!o.solid) continue;
+    const cx = Math.max(o.x, Math.min(x, o.x + o.w));
+    const cy = Math.max(o.y, Math.min(y, o.y + o.h));
+    if ((x - cx) ** 2 + (y - cy) ** 2 < r * r) return true;
+  }
+  return false;
+}
+
+function safePlayerSpawn() {
+  for (let i = 0; i < 160; i++) {
+    const x = rand(player.r + 8, W - player.r - 8);
+    const y = rand(WALL_H + player.r + 8, H - player.r - 8);
+    if (!pointBlocked(x, y, player.r)) { player.x = x; player.y = y; return; }
+  }
+  player.x = W / 2;
+  player.y = H - 60;
+}
+
+/* ===== Персонажи с человеческим поведением ===== */
+function makeEntity(type) {
+  const isTarget = type === 'target';
+  const e = {
+    x: 0, y: 0,
+    r: isTarget ? 17 : 16,
+    type,
+    emoji: isTarget ? '👦' : '👧',
+    heading: rand(0, Math.PI * 2),
+    desiredHeading: 0,
+    speed: 0,
+    targetSpeed: 0,
+    maxSpeed: isTarget ? rand(85, 115) : rand(50, 80),
+    turnRate: isTarget ? rand(2.8, 4.2) : rand(1.8, 2.8),
+    state: 'idle',
+    stateTimer: rand(0.15, 0.9),
+    phase: rand(0, Math.PI * 2),
+    idleRange: isTarget ? [0.25, 0.9] : [0.5, 1.8],
+    walkRange: isTarget ? [1.2, 2.8] : [1.8, 4.0],
+    stunned: 0
+  };
+  e.desiredHeading = e.heading;
+  safeSpawnEntity(e);
+  return e;
+}
+
+function safeSpawnEntity(e) {
+  for (let i = 0; i < 160; i++) {
+    e.x = rand(e.r + 8, W - e.r - 8);
+    e.y = rand(WALL_H + e.r + 8, H - e.r - 8);
+    if (!pointBlocked(e.x, e.y, e.r)) return;
+  }
+}
+
+function respawn(e) {
+  safeSpawnEntity(e);
+  e.heading = rand(0, Math.PI * 2);
+  e.desiredHeading = e.heading;
+  e.speed = 0;
+  e.targetSpeed = 0;
+  e.state = 'idle';
+  e.stateTimer = rand(0.2, 0.8);
+  e.stunned = 0;
+}
+
+function resetEntities() {
+  entities = [];
+  for (let i = 0; i < 7; i++) entities.push(makeEntity('target'));
+  for (let i = 0; i < 10; i++) entities.push(makeEntity('innocent'));
+}
+
+function pickNewHeading(e, sharpChance) {
+  const sharp = Math.random() < sharpChance;
+  const delta = sharp ? rand(-Math.PI, Math.PI) : rand(-Math.PI / 3, Math.PI / 3);
+  e.desiredHeading = e.heading + delta;
+}
+
+function updateEntity(e, dt) {
+  // ===== Оглушение после пятнания: стоим на месте, мигаем, через 5 сек оживаем =====
+  if (e.stunned > 0) {
+    e.stunned -= dt;
+    e.speed = 0;
+    e.targetSpeed = 0;
+    if (e.stunned <= 0) {
+      e.stunned = 0;
+      e.state = 'walk';
+      e.stateTimer = rand(e.walkRange[0], e.walkRange[1]);
+      e.targetSpeed = e.maxSpeed * rand(0.6, 1);
+      pickNewHeading(e, 0.3);
+    }
+    return;
+  }
+
+  // ===== State machine: ходит / стоит =====
+  e.stateTimer -= dt;
+  if (e.stateTimer <= 0) {
+    if (e.state === 'idle') {
+      e.state = 'walk';
+      e.stateTimer = rand(e.walkRange[0], e.walkRange[1]);
+      e.targetSpeed = e.maxSpeed * rand(0.7, 1);
+      pickNewHeading(e, 0.2);
+    } else {
+      e.state = 'idle';
+      e.stateTimer = rand(e.idleRange[0], e.idleRange[1]);
+      e.targetSpeed = 0;
+    }
+  }
+
+  if (e.state === 'walk' && Math.random() < dt * 0.35) {
+    e.targetSpeed = e.maxSpeed * rand(0.55, 1);
+  }
+
+  if (e.state === 'walk' && Math.random() < dt * 0.4) {
+    pickNewHeading(e, 0.15);
+  }
+
+  // ===== Плавный разворот =====
+  let diff = e.desiredHeading - e.heading;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  const maxTurn = e.turnRate * dt;
+  if (Math.abs(diff) <= maxTurn) e.heading = e.desiredHeading;
+  else e.heading += Math.sign(diff) * maxTurn;
+
+  // ===== Плавное изменение скорости =====
+  const accel = 180;
+  if (e.speed < e.targetSpeed) e.speed = Math.min(e.targetSpeed, e.speed + accel * dt);
+  else e.speed = Math.max(e.targetSpeed, e.speed - accel * dt);
+
+  // ===== Движение =====
+  e.x += Math.cos(e.heading) * e.speed * dt;
+  e.y += Math.sin(e.heading) * e.speed * dt;
+  e.phase += dt * (e.speed * 0.08 + 1.5);
+
+  // ===== Стены =====
+  let hitWall = false;
+  if (e.x < e.r) { e.x = e.r; if (Math.cos(e.heading) < -0.3) hitWall = true; }
+  if (e.x > W - e.r) { e.x = W - e.r; if (Math.cos(e.heading) > 0.3) hitWall = true; }
+  if (e.y < WALL_H + e.r) { e.y = WALL_H + e.r; if (Math.sin(e.heading) < -0.3) hitWall = true; }
+  if (e.y > H - e.r) { e.y = H - e.r; if (Math.sin(e.heading) > 0.3) hitWall = true; }
+
+  if (hitWall) {
+    e.desiredHeading = Math.atan2(H / 2 - e.y, W / 2 - e.x);
+    if (e.state === 'idle') {
+      e.state = 'walk';
+      e.stateTimer = rand(e.walkRange[0], e.walkRange[1]);
+      e.targetSpeed = e.maxSpeed * rand(0.6, 1);
+    }
+  }
+
+  // ===== Столкновение с партами / столом =====
+  for (const o of obstacles) {
+    if (!o.solid) continue;
+    const cx = Math.max(o.x, Math.min(e.x, o.x + o.w));
+    const cy = Math.max(o.y, Math.min(e.y, o.y + o.h));
+    const dx = e.x - cx, dy = e.y - cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < e.r * e.r && d2 > 0.0001) {
+      const d = Math.sqrt(d2);
+      const nx = dx / d, ny = dy / d;
+      e.x += nx * (e.r - d);
+      e.y += ny * (e.r - d);
+
+      const cosA = Math.cos(e.desiredHeading), sinA = Math.sin(e.desiredHeading);
+      const dot = cosA * nx + sinA * ny;
+      if (dot < -0.15) {
+        const rcos = cosA - 2 * dot * nx;
+        const rsin = sinA - 2 * dot * ny;
+        e.desiredHeading = Math.atan2(rsin, rcos);
+        if (e.state === 'idle') {
+          e.state = 'walk';
+          e.stateTimer = rand(e.walkRange[0], e.walkRange[1]);
+          e.targetSpeed = e.maxSpeed * rand(0.6, 1);
+        }
+      }
+    }
+  }
+}
+
+/* ===== Игровой цикл ===== */
+function startGame() {
+  score = 0;
+  mistakes = 0;
+  timeLeft = 60;
+  player.invuln = 0;
+  player.phase = 0;
+  player.moving = false;
+  running = true;
+  makeObstacles();
+  safePlayerSpawn();
+  resetEntities();
+  overlay.classList.add('hidden');
+  scoreEl.textContent = '0';
+  missEl.textContent = '0';
+  timeEl.textContent = '60';
+  last = performance.now();
+  requestAnimationFrame(loop);
+}
+
+function endGame(win) {
+  running = false;
+  overlay.classList.remove('hidden');
+  overlayTitle.textContent = win ? 'Время вышло!' : 'Слишком много ошибок';
+  overlayText.innerHTML = `Очки: <b>${score}</b>. ${win ? 'Отличный забег!' : 'Попробуй ещё раз — не задевай 😊.'}`;
+  overlaySmall.textContent = 'Нажми «Ещё раз», чтобы продолжить.';
+  startBtn.textContent = 'Ещё раз';
+}
+
+function loop(now) {
+  if (!running) { draw(); return; }
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function update(dt) {
+  timeLeft -= dt;
+  if (timeLeft <= 0) {
+    timeLeft = 0;
+    timeEl.textContent = '0';
+    endGame(true);
+    return;
+  }
+  timeEl.textContent = Math.ceil(timeLeft);
+  player.invuln = Math.max(0, player.invuln - dt);
+
+  // ===== Управление игроком =====
+  let dx = 0, dy = 0;
+  if (keys.has('ArrowLeft') || keys.has('a') || keys.has('ф')) dx -= 1;
+  if (keys.has('ArrowRight') || keys.has('d') || keys.has('в')) dx += 1;
+  if (keys.has('ArrowUp') || keys.has('w') || keys.has('ц')) dy -= 1;
+  if (keys.has('ArrowDown') || keys.has('s') || keys.has('ы')) dy += 1;
+
+  if (dx === 0 && dy === 0 && pointer.active) {
+    dx = pointer.x - player.x;
+    dy = pointer.y - player.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 4) { dx /= len; dy /= len; } else { dx = 0; dy = 0; }
+  } else {
+    const len = Math.hypot(dx, dy);
+    if (len > 0) { dx /= len; dy /= len; }
+  }
+  player.moving = (dx !== 0 || dy !== 0);
+  if (player.moving) player.phase += dt * 11;
+
+  movePlayerAxis(dx * player.speed * dt, 'x');
+  movePlayerAxis(dy * player.speed * dt, 'y');
+  player.x = Math.max(player.r, Math.min(W - player.r, player.x));
+  player.y = Math.max(WALL_H + player.r, Math.min(H - player.r, player.y));
+
+  // ===== Обновление ботов =====
+  for (const e of entities) updateEntity(e, dt);
+
+  // ===== Расталкивание ботов (оглушённые — неподвижная опора) =====
+  for (let i = 0; i < entities.length; i++) {
+    for (let j = i + 1; j < entities.length; j++) {
+      const a = entities[i], b = entities[j];
+      const ddx = b.x - a.x, ddy = b.y - a.y;
+      const dd2 = ddx * ddx + ddy * ddy;
+      const minD = a.r + b.r + 2;
+      if (dd2 < minD * minD && dd2 > 0.0001) {
+        const d = Math.sqrt(dd2);
+        const push = (minD - d);
+        const nx = ddx / d, ny = ddy / d;
+        const aFixed = a.stunned > 0;
+        const bFixed = b.stunned > 0;
+        if (aFixed && bFixed) continue;
+        if (aFixed) {
+          b.x += nx * push; b.y += ny * push;
+        } else if (bFixed) {
+          a.x -= nx * push; a.y -= ny * push;
+        } else {
+          const half = push / 2;
+          a.x -= nx * half; a.y -= ny * half;
+          b.x += nx * half; b.y += ny * half;
+        }
+      }
+    }
+  }
+  for (const e of entities) {
+    e.x = Math.max(e.r, Math.min(W - e.r, e.x));
+    e.y = Math.max(WALL_H + e.r, Math.min(H - e.r, e.y));
+  }
+
+  // ===== Встречи с игроком =====
+  if (player.invuln > 0) return;
+  for (const e of entities) {
+    if (e.stunned > 0) continue; // уже оглушён — повторно не считаем
+    if (Math.hypot(player.x - e.x, player.y - e.y) < player.r + e.r) {
+      if (e.type === 'target') {
+        score++;
+        scoreEl.textContent = score;
+        // Не телепорт! Замирает и мигает 5 секунд.
+        e.stunned = 5;
+        e.speed = 0;
+        e.targetSpeed = 0;
+      } else {
+        mistakes++;
+        missEl.textContent = mistakes;
+        player.invuln = 1.2;
+        respawn(e);
+        if (mistakes >= 3) { endGame(false); return; }
+      }
+    }
+  }
+}
+
+function movePlayerAxis(d, axis) {
+  player[axis] += d;
+  for (const o of obstacles) {
+    if (!o.solid) continue;
+    resolveAxis(player, o, axis);
+  }
+}
+
+function resolveAxis(c, r, axis) {
+  const cx = Math.max(r.x, Math.min(c.x, r.x + r.w));
+  const cy = Math.max(r.y, Math.min(c.y, r.y + r.h));
+  const dx = c.x - cx, dy = c.y - cy;
+  if (dx * dx + dy * dy >= c.r * c.r) return;
+  if (axis === 'x') {
+    if (dx > 0) c.x = r.x + r.w + c.r;
+    else if (dx < 0) c.x = r.x - c.r;
+    else {
+      const left = c.x - r.x, right = r.x + r.w - c.x;
+      c.x = left < right ? r.x - c.r : r.x + r.w + c.r;
+    }
+  } else {
+    if (dy > 0) c.y = r.y + r.h + c.r;
+    else if (dy < 0) c.y = r.y - c.r;
+    else {
+      const top = c.y - r.y, bot = r.y + r.h - c.y;
+      c.y = top < bot ? r.y - c.r : r.y + r.h + c.r;
+    }
+  }
+}
+
+/* ===== Отрисовка ===== */
+function draw() {
+  ctx.fillStyle = '#f3e7d3';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#e3d2b3';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 60) {
+    ctx.beginPath(); ctx.moveTo(x, WALL_H); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = WALL_H; y < H; y += 60) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  ctx.fillStyle = '#d9c8a8';
+  ctx.fillRect(0, 0, W, WALL_H);
+  ctx.fillStyle = '#c2ae8a';
+  ctx.fillRect(0, WALL_H - 4, W, 4);
+
+  const bw = Math.min(W * 0.7, 640);
+  const bx = (W - bw) / 2;
+  ctx.fillStyle = '#7a5a3a';
+  ctx.fillRect(bx - 4, 22, bw + 8, 34);
+  ctx.fillStyle = '#2f4a34';
+  ctx.fillRect(bx, 26, bw, 26);
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(bx + 16, 34); ctx.lineTo(bx + bw * 0.35, 34); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(bx + 16, 42); ctx.lineTo(bx + bw * 0.55, 42); ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(bx + 10, 54, 8, 3);
+  ctx.fillRect(bx + 24, 54, 6, 3);
+
+  const clkX = W - 44, clkY = 38;
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(clkX, clkY, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#333'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(clkX, clkY); ctx.lineTo(clkX, clkY - 9); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(clkX, clkY); ctx.lineTo(clkX + 6, clkY); ctx.stroke();
+
+  for (const o of obstacles) drawObstacle(o);
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Боты: обычные + оглушённые (мигают)
+  const nowMs = performance.now();
+  const blinkOn = Math.floor(nowMs / 150) % 2 === 0;
+  for (const e of entities) {
+    const bob = e.speed > 8 ? Math.abs(Math.sin(e.phase)) * 2.6 : 0;
+    ctx.save();
+    if (e.stunned > 0) {
+      ctx.globalAlpha = blinkOn ? 1 : 0.15;
+    }
+    ctx.font = `${e.r * 2}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
+    ctx.fillText(e.emoji, e.x, e.y - bob);
+    ctx.restore();
+  }
+
+  // Игрок
+  const pBob = player.moving ? Math.abs(Math.sin(player.phase)) * 2.6 : 0;
+  ctx.save();
+  if (player.invuln > 0) {
+    ctx.globalAlpha = 0.45 + 0.55 * Math.abs(Math.sin(performance.now() / 100));
+  }
+  ctx.font = `${player.r * 2.2}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
+  ctx.fillText('👧🏻', player.x, player.y - pBob);
+  ctx.restore();
+
+  if (player.invuln > 0) {
+    ctx.fillStyle = 'rgba(255,0,0,0.08)';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function drawObstacle(o) {
+  if (o.type === 'teacher') {
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(o.x + 4, o.y + 4, o.w, o.h);
+    ctx.fillStyle = '#7a4a24';
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    ctx.fillStyle = '#a86a3a';
+    ctx.fillRect(o.x + 4, o.y + 4, o.w - 8, o.h - 8);
+    ctx.fillStyle = '#f4e3c2';
+    ctx.fillRect(o.x + o.w * 0.6, o.y + 8, 26, 7);
+    ctx.fillStyle = '#e8d2a8';
+    ctx.fillRect(o.x + o.w * 0.6, o.y + 17, 26, 7);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(o.x + 12, o.y + 12, 20, 14);
+    ctx.strokeStyle = '#c8bda5'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(o.x + 14, o.y + 19); ctx.lineTo(o.x + 30, o.y + 19); ctx.stroke();
+  } else if (o.type === 'desk') {
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(o.x + 3, o.y + 3, o.w, o.h);
+    ctx.fillStyle = '#8a5a30';
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    ctx.fillStyle = '#b47644';
+    ctx.fillRect(o.x + 3, o.y + 3, o.w - 6, o.h - 6);
+    ctx.fillStyle = '#fff8e0';
+    ctx.fillRect(o.x + o.w * 0.3, o.y + o.h * 0.25, o.w * 0.4, o.h * 0.5);
+    ctx.strokeStyle = '#c8bda5';
+    ctx.beginPath();
+    ctx.moveTo(o.x + o.w * 0.34, o.y + o.h * 0.42);
+    ctx.lineTo(o.x + o.w * 0.66, o.y + o.h * 0.42);
+    ctx.stroke();
+  } else if (o.type === 'chair') {
+    ctx.fillStyle = '#5a3a1a';
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    ctx.fillStyle = '#6f4a24';
+    ctx.fillRect(o.x + 2, o.y + 2, o.w - 4, o.h - 4);
+  } else if (o.type === 'shelf') {
+    ctx.fillStyle = '#6a4a2a';
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    const colors = ['#e74c3c', '#3498db', '#f1c40f', '#2ecc71', '#9b59b6', '#e67e22'];
+    const widths = [5, 4, 6, 4, 5];
+    const shelves = 3;
+    const sh = (o.h - 6) / shelves;
+    for (let s = 0; s < shelves; s++) {
+      const sy = o.y + 4 + s * sh;
+      let bxx = o.x + 4;
+      let bi = s;
+      while (bxx + 5 < o.x + o.w - 4) {
+        const bwd = widths[bi % widths.length];
+        if (bxx + bwd > o.x + o.w - 4) break;
+        ctx.fillStyle = colors[bi % colors.length];
+        ctx.fillRect(bxx, sy, bwd, sh - 4);
+        bxx += bwd + 1;
+        bi++;
+      }
+      ctx.fillStyle = '#4a3018';
+      ctx.fillRect(o.x + 2, sy + sh - 4, o.w - 4, 2);
+    }
+  }
+}
+
+/* ===== Ввод ===== */
+document.addEventListener('keydown', e => {
+  keys.add(e.key);
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) e.preventDefault();
+  pointer.active = false;
+});
+document.addEventListener('keyup', e => keys.delete(e.key));
+
+canvas.addEventListener('pointerdown', e => {
+  pointer.active = true;
+  pointer.x = e.clientX;
+  pointer.y = e.clientY;
+});
+canvas.addEventListener('pointermove', e => {
+  if (pointer.active) { pointer.x = e.clientX; pointer.y = e.clientY; }
+});
+window.addEventListener('pointerup', () => pointer.active = false);
+window.addEventListener('pointercancel', () => pointer.active = false);
+startBtn.addEventListener('click', startGame);
+
+resize();
+draw();
+</script>
+</body>
+</html>
