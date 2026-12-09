@@ -38,6 +38,7 @@
 const tg = window.Telegram?.WebApp;
 tg?.ready();
 tg?.expand();
+tg?.disableVerticalSwipes?.();
 
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
@@ -69,7 +70,10 @@ let player = { x: PLAY_W / 2, y: WALL_H + PLAY_H / 2, r: 20, speed: 270, invuln:
 let entities = [];
 let obstacles = [];
 const keys = new Set();
-let pointer = { x: 0, y: 0, active: false };
+// Объекты для управления		
+//let pointer = { x: 0, y: 0, active: false };
+let mouse = { active: false, x: 0, y: 0 };
+let joystick = { active: false, startX: 0, startY: 0, curX: 0, curY: 0, dx: 0, dy: 0, radius: 60 };
 
 function rand(a, b) { return Math.random() * (b - a) + a; }
 
@@ -368,21 +372,62 @@ function update(dt) {
   timeEl.textContent = Math.ceil(timeLeft);
   player.invuln = Math.max(0, player.invuln - dt);
 
-  let dx = 0, dy = 0;
-  if (keys.has('ArrowLeft') || keys.has('a') || keys.has('ф')) dx -= 1;
-  if (keys.has('ArrowRight') || keys.has('d') || keys.has('в')) dx += 1;
-  if (keys.has('ArrowUp') || keys.has('w') || keys.has('ц')) dy -= 1;
-  if (keys.has('ArrowDown') || keys.has('s') || keys.has('ы')) dy += 1;
+   let dx = 0, dy = 0;
 
-  if (dx === 0 && dy === 0 && pointer.active) {
-    dx = pointer.x - player.x;
-    dy = pointer.y - player.y;
+  // if (keys.has('ArrowLeft') || keys.has('a') || keys.has('ф')) dx -= 1;
+  // if (keys.has('ArrowRight') || keys.has('d') || keys.has('в')) dx += 1;
+  // if (keys.has('ArrowUp') || keys.has('w') || keys.has('ц')) dy -= 1;
+  // if (keys.has('ArrowDown') || keys.has('s') || keys.has('ы')) dy += 1;
+
+  // if (dx === 0 && dy === 0 && pointer.active) {
+  //   dx = pointer.x - player.x;
+  //   dy = pointer.y - player.y;
+  //   const len = Math.hypot(dx, dy);
+  //   if (len > 4) { dx /= len; dy /= len; } else { dx = 0; dy = 0; }
+  // } else {
+  //   const len = Math.hypot(dx, dy);
+  //   if (len > 0) { dx /= len; dy /= len; }
+  // }
+  
+  // Клавиатура
+  if (keys.has('ArrowLeft')||keys.has('a')||keys.has('ф')) dx-=1;
+  if (keys.has('ArrowRight')||keys.has('d')||keys.has('в')) dx+=1;
+  if (keys.has('ArrowUp')||keys.has('w')||keys.has('ц')) dy-=1;
+  if (keys.has('ArrowDown')||keys.has('s')||keys.has('ы')) dy+=1;
+
+  // Мышка (если нажата кнопка мыши)
+  if (dx === 0 && dy === 0 && mouse.active) {
+    dx = mouse.x - player.x;
+    dy = mouse.y - player.y;
     const len = Math.hypot(dx, dy);
-    if (len > 4) { dx /= len; dy /= len; } else { dx = 0; dy = 0; }
-  } else {
-    const len = Math.hypot(dx, dy);
-    if (len > 0) { dx /= len; dy /= len; }
+    if (len > 10) { // Мертвая зона, чтобы не дергался на месте
+      dx /= len; dy /= len;
+    } else {
+      dx = 0; dy = 0;
+    }
   }
+
+  // Джойстик (если активно касание)
+  if (dx===0 && dy===0 && joystick.active) {
+    const len = Math.hypot(joystick.dx, joystick.dy);
+    if (len > 5) {
+      dx = joystick.dx / Math.max(len, joystick.radius * 0.5);
+      dy = joystick.dy / Math.max(len, joystick.radius * 0.5);
+      const l = Math.hypot(dx, dy);
+      if (l > 1) { dx/=l; dy/=l; }
+    }
+  } 
+  // else {
+  //   const len = Math.hypot(dx,dy);
+  //   if (len>0) { dx/=len; dy/=len; }
+  //}
+
+  // Нормализация для клавиатуры
+  if (dx !== 0 || dy !== 0) {
+    const len = Math.hypot(dx, dy);
+    if (len > 1) { dx /= len; dy /= len; }
+  }
+
   player.moving = (dx !== 0 || dy !== 0);
   if (player.moving) player.phase += dt * 11;
 
@@ -433,12 +478,14 @@ function update(dt) {
         e.stunned = 5;
         e.speed = 0;
         e.targetSpeed = 0;
+        tg?.HapticFeedback?.impactOccurred('light'); // --- ВИБРАЦИЯ ПРИ УСПЕХЕ
       } else {
         mistakes++;
         missEl.textContent = mistakes;
         player.invuln = 1.2;
         respawn(e);
         if (mistakes >= 3) { endGame(false); return; }
+        tg?.HapticFeedback?.notificationOccurred('error'); // --- ВИБРАЦИЯ ПРИ ОШИБКЕ
       }
     }
   }
@@ -565,6 +612,38 @@ function draw() {
   ctx.strokeRect(0, 0, LOGICAL_W, LOGICAL_H);
 
   ctx.restore();
+
+  // Джойстик рисуем в экранных координатах (поверх всего и без масштабирования)
+  drawJoystick();
+}
+
+function drawJoystick() {
+  if (!joystick.active) return;
+  ctx.save();
+  ctx.globalAlpha = 0.4;
+  
+  // Внешний круг
+  ctx.fillStyle = '#f4e8d0';
+  ctx.strokeStyle = '#8b6239';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(joystick.startX, joystick.startY, joystick.radius, 0, Math.PI*2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Внутренний стик
+  const dist = Math.min(Math.hypot(joystick.dx, joystick.dy), joystick.radius);
+  const angle = Math.atan2(joystick.dy, joystick.dx);
+  const knobX = joystick.startX + Math.cos(angle) * dist;
+  const knobY = joystick.startY + Math.sin(angle) * dist;
+
+  ctx.fillStyle = '#e8c840';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(knobX, knobY, joystick.radius * 0.4, 0, Math.PI*2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawObstacle(o) {
@@ -636,26 +715,97 @@ function drawObstacle(o) {
 document.addEventListener('keydown', e => {
   keys.add(e.key);
   if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) e.preventDefault();
-  pointer.active = false;
+  //pointer.active = false;
 });
 document.addEventListener('keyup', e => keys.delete(e.key));
 
+// canvas.addEventListener('pointerdown', e => {
+//   const p = screenToLogical(e.clientX, e.clientY);
+//   pointer.active = true;
+//   pointer.x = p.x;
+//   pointer.y = p.y;
+// });
+// canvas.addEventListener('pointermove', e => {
+//   if (pointer.active) {
+//     const p = screenToLogical(e.clientX, e.clientY);
+//     pointer.x = p.x;
+//     pointer.y = p.y;
+//   }
+// });
+// window.addEventListener('pointerup', () => pointer.active = false);
+//window.addEventListener('pointercancel', () => pointer.active = false);
+
+ startBtn.addEventListener('click', startGame);
+
+ // Умный обработчик событий (Мышка / Тач)
 canvas.addEventListener('pointerdown', e => {
-  const p = screenToLogical(e.clientX, e.clientY);
-  pointer.active = true;
-  pointer.x = p.x;
-  pointer.y = p.y;
-});
-canvas.addEventListener('pointermove', e => {
-  if (pointer.active) {
+  if (!running) return;
+  if (e.clientY < cssH * 0.2) return; // Игнорируем верхнюю панель
+
+  if (e.pointerType === 'mouse') {
+    mouse.active = true;
     const p = screenToLogical(e.clientX, e.clientY);
-    pointer.x = p.x;
-    pointer.y = p.y;
+    mouse.x = p.x;
+    mouse.y = p.y;
+  } else {
+    joystick.active = true;
+    joystick.startX = e.clientX;
+    joystick.startY = e.clientY;
+    joystick.curX = e.clientX;
+    joystick.curY = e.clientY;
+    joystick.dx = 0;
+    joystick.dy = 0;
   }
 });
-window.addEventListener('pointerup', () => pointer.active = false);
-window.addEventListener('pointercancel', () => pointer.active = false);
-startBtn.addEventListener('click', startGame);
+
+// // Появление джойстика при касании
+// canvas.addEventListener('pointerdown', e => {
+//   if (!running) return;
+//   if (e.clientY < cssH * 0.2) return; // Игнорируем верхнюю панель (HUD)
+
+//   joystick.active = true;
+//   joystick.startX = e.clientX;
+//   joystick.startY = e.clientY;
+//   joystick.curX = e.clientX;
+//   joystick.curY = e.clientY;
+//   joystick.dx = 0;
+//   joystick.dy = 0;
+// });
+
+canvas.addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse' && mouse.active) {
+    const p = screenToLogical(e.clientX, e.clientY);
+    mouse.x = p.x;
+    mouse.y = p.y;
+  } else if (joystick.active && e.pointerType !== 'mouse') {
+    joystick.curX = e.clientX;
+    joystick.curY = e.clientY;
+    joystick.dx = e.clientX - joystick.startX;
+    joystick.dy = e.clientY - joystick.startY;
+  }
+});
+
+// const releaseJoystick = () => {
+//   joystick.active = false;
+//   joystick.dx = 0;
+//   joystick.dy = 0;
+// };
+
+const releaseControls = (e) => {
+  if (e.pointerType === 'mouse') {
+    mouse.active = false;
+  } else {
+    joystick.active = false;
+    joystick.dx = 0;
+    joystick.dy = 0;
+  }
+};
+
+// window.addEventListener('pointerup', releaseJoystick);
+// window.addEventListener('pointercancel', releaseJoystick);
+
+window.addEventListener('pointerup', releaseControls);
+window.addEventListener('pointercancel', releaseControls);
 
 /* ===== Старт ===== */
 makeObstacles();
